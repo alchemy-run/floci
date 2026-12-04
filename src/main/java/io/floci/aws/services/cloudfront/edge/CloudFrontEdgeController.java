@@ -536,6 +536,14 @@ public class CloudFrontEdgeController {
             targetPort = gateway.getPort() > 0 ? gateway.getPort() : config.port();
             scheme = "http";
         } else {
+            // Floci's own Web Function, execute-api and Function URL hosts are served in-process,
+            // as they are for a distribution without functions: the private-address guard below
+            // would refuse their loopback address.
+            Response flociOrigin = servingController.forwardEdgeFlociOrigin(distribution, resolved, forwardUri,
+                    query.isEmpty() ? null : query.substring(1), method, outboundHeaders, body);
+            if (flociOrigin != null) {
+                return flociOrigin;
+            }
             targetHost = reachableHost(host);
             targetPort = port;
             URI target = CloudFrontServingController.buildCustomOriginUri(
