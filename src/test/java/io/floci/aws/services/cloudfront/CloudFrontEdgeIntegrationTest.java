@@ -1,12 +1,18 @@
 package io.floci.aws.services.cloudfront;
 
 import com.sun.net.httpserver.HttpServer;
+import io.floci.aws.services.iam.IamService;
+import io.floci.aws.services.s3.S3Service;
+import io.floci.aws.testing.PartitionCleanup;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.response.ExtractableResponse;
 import io.restassured.response.Response;
+import jakarta.inject.Inject;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
+import java.io.ByteArrayOutputStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -20,6 +26,8 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.containsString;
@@ -40,6 +48,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CloudFrontEdgeIntegrationTest {
 
     private static final String NS = "http://cloudfront.amazonaws.com/doc/2020-05-31/";
+
+    @Inject
+    S3Service s3Service;
+
+    @Inject
+    IamService iamService;
+
+    @RegisterExtension
+    final PartitionCleanup cleanup = new PartitionCleanup();
 
     private record Function(String name, String arn, String developmentEtag) {}
 
@@ -556,6 +573,102 @@ class CloudFrontEdgeIntegrationTest {
                 }
             }
         }
+    }
+
+    /**
+     * A function that selects an origin Floci hosts itself, a Web Function endpoint or a Function
+     * URL, reaches it in-process, as a distribution without functions does, rather than the
+     * private-address guard refusing Floci's own loopback address. Each origin answers without an
+     * execution environment, so no Docker: a disabled endpoint and an unsigned AWS_IAM URL.
+     */
+    @Test
+    @Timeout(90)
+    void reachesOriginsFlociHostsSelectedByAFunction() throws Exception {
+        String suffix = Long.toString(System.nanoTime(), 36);
+        String webFunction = "edge-web-" + suffix;
+        String endpointDomain = CloudFrontWebFunctionOriginServingTest.createFunction(
+                s3Service, iamService, cleanup, webFunction, "ApplicationManaged");
+        given().contentType("application/json").body("{\"throttleConfig\": {\"rateLimit\": 0}}")
+                .when().patch("/2025-03-07/web-functions/" + webFunction + "/endpoints/dev")
+                .then().statusCode(202);
+        String webHost = endpointDomain.substring(0, endpointDomain.lastIndexOf(':'));
+        String urlHost = createIamFunctionUrlHost("edge-url-" + suffix);
+
+        String kvsName = "edge-floci-origin-kvs";
+        String kvsArn = null;
+        Function function = null;
+        try {
+            kvsArn = createKeyValueStore(kvsName, "origin", "{}");
+            function = createFunction("edge-floci-origin-fn", """
+                    import cf from "cloudfront";
+                    async function handler(event) {
+                      cf.updateRequestOrigin(JSON.parse(await cf.kvs().get("origin")));
+                      return event.request;
+                    }
+                    """, kvsArn);
+            String id = createDistribution("edge-floci-origin", function.arn());
+            try {
+                int port = assignedPort(id);
+                putKey(kvsArn, "origin", """
+                        {"domainName":"%s","customOriginConfig":{"protocol":"https","port":443}}
+                        """.formatted(webHost));
+                HttpResponse<String> web = requestEdge(port, "/");
+                assertEquals(503, web.statusCode(), web.body());
+                assertEquals("Platform.EndpointDisabled",
+                        web.headers().firstValue("lambda-web-error-type").orElse(null), web.body());
+
+                putKey(kvsArn, "origin", """
+                        {"domainName":"%s","customOriginConfig":{"protocol":"https","port":443}}
+                        """.formatted(urlHost));
+                HttpResponse<String> url = requestEdge(port, "/");
+                assertEquals(403, url.statusCode(), url.body());
+                assertTrue(url.body().contains("Forbidden"), url.body());
+
+                // A Function URL host no function owns is not Floci's, so the guard still applies.
+                putKey(kvsArn, "origin", """
+                        {"domainName":"%s","customOriginConfig":{"protocol":"https","port":443}}
+                        """.formatted("0".repeat(32) + urlHost.substring(urlHost.indexOf('.'))));
+                HttpResponse<String> unknown = requestEdge(port, "/");
+                assertEquals(502, unknown.statusCode(), unknown.body());
+            } finally {
+                deleteDistribution(id);
+            }
+        } finally {
+            try {
+                if (function != null) {
+                    deleteFunction(function);
+                }
+            } finally {
+                if (kvsArn != null) {
+                    deleteKeyValueStore(kvsName);
+                }
+            }
+        }
+    }
+
+    /** Creates a function with an AWS_IAM Function URL and returns the URL's host, without its port. */
+    private String createIamFunctionUrlHost(String functionName) throws Exception {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
+            zip.putNextEntry(new ZipEntry("index.js"));
+            zip.write("exports.handler = async () => ({ statusCode: 200 });".getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+        }
+        given().contentType("application/json")
+                .body("""
+                        {"FunctionName":"%s","Runtime":"nodejs20.x",
+                         "Role":"arn:aws:iam::000000000000:role/lambda-role",
+                         "Handler":"index.handler","Code":{"ZipFile":"%s"}}
+                        """.formatted(functionName, Base64.getEncoder().encodeToString(bytes.toByteArray())))
+                .when().post("/2015-03-31/functions")
+                .then().statusCode(201);
+        cleanup.register(() -> given().when().delete("/2015-03-31/functions/" + functionName));
+        String functionUrl = given().contentType("application/json")
+                .body("{\"AuthType\":\"AWS_IAM\"}")
+                .when().post("/2021-10-31/functions/" + functionName + "/url")
+                .then().statusCode(201)
+                .extract().path("FunctionUrl");
+        return URI.create(functionUrl).getHost();
     }
 
     private void putKey(String arn, String key, String value) {

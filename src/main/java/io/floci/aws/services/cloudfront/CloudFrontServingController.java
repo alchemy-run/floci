@@ -15,6 +15,7 @@ import io.floci.aws.services.cloudfront.model.Distribution;
 import io.floci.aws.services.cloudfront.model.DistributionConfig;
 import io.floci.aws.services.cloudfront.model.Origin;
 import io.floci.aws.services.cloudfront.model.OriginAccessControl;
+import io.floci.aws.services.lambda.LambdaService;
 import io.floci.aws.services.lambdaweb.LambdaWebIamAuth;
 import io.floci.aws.services.lambdaweb.LambdaWebService;
 import io.floci.aws.services.s3.ByteRange;
@@ -120,6 +121,7 @@ public class CloudFrontServingController {
     private final CloudFrontService service;
     private final S3Service s3Service;
     private final LambdaWebService lambdaWebService;
+    private final LambdaService lambdaService;
     private final ApiGatewayService apiGatewayService;
     private final ApiGatewayV2Service apiGatewayV2Service;
     private final ApiGatewayExecuteApiHostFilter executeApiHostFilter;
@@ -138,6 +140,7 @@ public class CloudFrontServingController {
     @Inject
     public CloudFrontServingController(CloudFrontService service, S3Service s3Service,
                                        LambdaWebService lambdaWebService, LambdaWebIamAuth lambdaWebIamAuth,
+                                       LambdaService lambdaService,
                                        ApiGatewayService apiGatewayService, ApiGatewayV2Service apiGatewayV2Service,
                                        ApiGatewayExecuteApiHostFilter executeApiHostFilter,
                                        EmulatorConfig emulatorConfig, CurrentVertxRequest currentVertxRequest,
@@ -145,6 +148,7 @@ public class CloudFrontServingController {
         this.service = service;
         this.s3Service = s3Service;
         this.lambdaWebService = lambdaWebService;
+        this.lambdaService = lambdaService;
         this.apiGatewayService = apiGatewayService;
         this.apiGatewayV2Service = apiGatewayV2Service;
         this.executeApiHostFilter = executeApiHostFilter;
@@ -879,8 +883,11 @@ public class CloudFrontServingController {
         // Floci serves its own Web Function and execute-api endpoints, whatever port and protocol the origin names.
         String webEndpoint = webFunctionEndpoint(origin);
         String executeApiHost = webEndpoint == null ? executeApiHost(origin) : null;
-        String selfHost = webEndpoint == null && executeApiHost == null ? selfHost(origin, viewerScheme) : null;
-        boolean inProcess = webEndpoint != null || executeApiHost != null || selfHost != null;
+        String functionUrlHost = webEndpoint == null && executeApiHost == null ? functionUrlHost(origin) : null;
+        String selfHost = webEndpoint == null && executeApiHost == null && functionUrlHost == null
+                ? selfHost(origin, viewerScheme) : null;
+        boolean inProcess = webEndpoint != null || executeApiHost != null || functionUrlHost != null
+                || selfHost != null;
         if (inProcess && originRequest.headers().stream()
                 .anyMatch(header -> "Host".equalsIgnoreCase(header.name()))) {
             // CloudFront checks the endpoint's certificate against the forwarded viewer Host, which it never
@@ -915,6 +922,9 @@ public class CloudFrontServingController {
         }
         if (executeApiHost != null) {
             originHeaders.put("Host", executeApiHost);
+        }
+        if (functionUrlHost != null) {
+            originHeaders.put("Host", functionUrlHost);
         }
         if (selfHost != null) {
             originHeaders.put("Host", selfHost);
@@ -1067,6 +1077,72 @@ public class CloudFrontServingController {
             LOG.debugv("CloudFront execute-api origin id is ambiguous: {0}", apiId);
             return null;
         }
+    }
+
+    /**
+     * The origin's host when it is a Function URL of a function in this Floci,
+     * {@code <url-id>.lambda-url.<region>.<floci hostname>}, which the Function URL filter then
+     * routes, and null otherwise.
+     */
+    private String functionUrlHost(Origin origin) {
+        String host;
+        try {
+            host = normalizeOriginHost(origin.getDomainName());
+        } catch (IllegalArgumentException ignored) {
+            // An invalid domain cannot name a local Function URL; the normal origin fetch rejects it.
+            return null;
+        }
+        String[] labels = host.split("\\.", 4);
+        if (labels.length < 4 || !"lambda-url".equals(labels[1])
+                || !(labels[3].equalsIgnoreCase(flociHostname) || labels[3].equalsIgnoreCase("localhost"))) {
+            return null;
+        }
+        try {
+            lambdaService.getTargetByUrlId(labels[0]);
+            return host;
+        } catch (AwsException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Forwards an edge request whose origin this Floci serves itself, a Web Function endpoint, an
+     * execute-api endpoint or a Function URL, to its own listener, as {@link #serve} does for a
+     * distribution without functions. The private-address guard that protects the other custom
+     * origins would refuse Floci's own loopback listener. Null when no Floci service owns the
+     * origin, so the caller forwards it as an ordinary custom origin.
+     */
+    public Response forwardEdgeFlociOrigin(Distribution distribution, CloudFrontResolvedOrigin resolved,
+                                           String forwardUri, String rawQuery, String method,
+                                           Map<String, String> headers, byte[] body) throws Exception {
+        Origin origin = resolved.origin();
+        String webEndpoint = webFunctionEndpoint(origin);
+        String executeApiHost = webEndpoint == null ? executeApiHost(origin) : null;
+        String functionUrlHost = webEndpoint == null && executeApiHost == null ? functionUrlHost(origin) : null;
+        String host = webEndpoint != null ? webEndpoint : executeApiHost != null ? executeApiHost : functionUrlHost;
+        if (host == null) {
+            return null;
+        }
+        String path = rawPath(forwardUri);
+        if (executeApiHost != null) {
+            // Dot segments would be resolved after the host filter's check and escape the API's stage.
+            path = CloudFrontRequestRouter.normalizePath(path);
+            if (!executeApiHostFilter.routes(executeApiHost, path)) {
+                byte[] notFound = ApiGatewayExecuteApiHostFilter.NOT_FOUND_BODY.getBytes(StandardCharsets.UTF_8);
+                return toResponse(new OriginResponse(404, MediaType.APPLICATION_JSON, notFound, notFound.length,
+                        Map.of()), !"HEAD".equals(method), null);
+            }
+        }
+        Map<String, String> originHeaders = new LinkedHashMap<>(headers);
+        originHeaders.put("host", host);
+        CloudFrontResolvedOrigin.AccessControl control = resolved.accessControl();
+        if (webEndpoint != null && control != null && control.enabled()
+                && "always-amz-auth".equals(control.signingBehavior())) {
+            originHeaders.putAll(lambdaWebIamAuth.cloudFrontSignature(distribution.getArn()));
+        }
+        int port = httpServer.getPort() > 0 ? httpServer.getPort() : flociPort;
+        URI target = buildCustomOriginUri("http", "127.0.0.1", port, path, rawQuery);
+        return forwardEdgeCustomOrigin(flociClient, target, method, originHeaders, body);
     }
 
     private static String rawPath(String forwardUri) {
