@@ -197,6 +197,51 @@ class ElbV2PreserveHostHeaderIntegrationTest {
         }
     }
 
+    @Test
+    void cancelsTargetResponseWhenClientDisconnects() throws Exception {
+        CompletableFuture<Void> targetClosed = new CompletableFuture<>();
+        HttpServer backend = vertx.createHttpServer().requestHandler(request -> {
+            if (!"/stream".equals(request.path())) {
+                request.response().end("healthy");
+                return;
+            }
+            request.response().closeHandler(ignored -> targetClosed.complete(null));
+            request.response().setChunked(true).write("first");
+        }).listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(2, TimeUnit.SECONDS);
+        String loadBalancerArn = null;
+        String targetGroupArn = null;
+        String listenerArn = null;
+        try {
+            int port = FreePorts.anyInterfacePort();
+            loadBalancerArn = createLoadBalancer("cancel-target-response-lb");
+            targetGroupArn = createTargetGroup("cancel-target-response-tg", "ip", backend.actualPort());
+            registerTarget(targetGroupArn, "127.0.0.1", backend.actualPort());
+            listenerArn = createListener(loadBalancerArn, targetGroupArn, port);
+
+            String host = loadBalancerDnsName(loadBalancerArn);
+            try (Socket socket = new Socket("127.0.0.1", port)) {
+                socket.setSoTimeout(2_000);
+                OutputStream output = socket.getOutputStream();
+                output.write(("GET /stream HTTP/1.1\r\nHost: " + host + "\r\n\r\n")
+                        .getBytes(StandardCharsets.ISO_8859_1));
+                output.flush();
+                BufferedReader input = new BufferedReader(
+                        new InputStreamReader(socket.getInputStream(), StandardCharsets.ISO_8859_1));
+                assertEquals(200, readStatus(input));
+                assertEquals("5", input.readLine());
+                assertEquals("first", input.readLine());
+            }
+
+            // Observe the target-side close before fixture teardown can close the stream.
+            await("target response closed").atMost(Duration.ofSeconds(3)).until(targetClosed::isDone);
+        } finally {
+            deleteListener(listenerArn);
+            deleteTargetGroup(targetGroupArn);
+            deleteLoadBalancer(loadBalancerArn);
+            backend.close().toCompletionStage().toCompletableFuture().get(2, TimeUnit.SECONDS);
+        }
+    }
+
     private static int readStatus(BufferedReader input) throws IOException {
         String statusLine = input.readLine();
         if (statusLine == null) {
