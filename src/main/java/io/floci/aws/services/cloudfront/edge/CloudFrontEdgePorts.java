@@ -1,6 +1,8 @@
 package io.floci.aws.services.cloudfront.edge;
 
 import io.floci.aws.config.EmulatorConfig;
+import io.floci.aws.core.common.WebSocketUpgrades;
+import io.floci.aws.services.cloudfront.CloudFrontWebSocketProxy;
 import io.vertx.core.Context;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
@@ -42,7 +44,8 @@ import java.util.concurrent.TimeUnit;
  * behavior matching, CloudFront Functions, origin selection — is shared with the
  * Host-addressed path and cannot drift from it. The viewer's {@code Host} is
  * passed through untouched, so a function sees the hostname the request really
- * arrived on.
+ * arrived on. WebSocket handshakes go directly to the shared tunnel before
+ * the HTTP relay consumes the request and removes its upgrade fields.
  *
  * <p>Ports come from {@code floci.services.cloudfront.edge-base-port} ..
  * {@code edge-max-port}, or from the explicit {@code edge-ports} list. A
@@ -62,6 +65,7 @@ public class CloudFrontEdgePorts {
 
     private final EmulatorConfig config;
     private final Vertx vertx;
+    private final CloudFrontWebSocketProxy webSockets;
     /** Quarkus's own view of the running gateway, not the Vert.x server type below. */
     private final io.quarkus.vertx.http.HttpServer gateway;
 
@@ -76,7 +80,8 @@ public class CloudFrontEdgePorts {
 
     @Inject
     public CloudFrontEdgePorts(EmulatorConfig config, Vertx vertx,
-                               io.quarkus.vertx.http.HttpServer gateway) {
+                               io.quarkus.vertx.http.HttpServer gateway, CloudFrontWebSocketProxy webSockets) {
+        this.webSockets = webSockets;
         this.config = config;
         this.vertx = vertx;
         this.gateway = gateway;
@@ -221,7 +226,13 @@ public class CloudFrontEdgePorts {
         HttpServer server = vertx.createHttpServer(new HttpServerOptions()
                 .setHost("0.0.0.0")
                 .setPort(port));
-        server.requestHandler(req -> proxy(distributionId, req));
+        server.requestHandler(req -> {
+            if (WebSocketUpgrades.isHandshake(req)) {
+                webSockets.handleEdge(req, distributionId, () -> proxy(distributionId, req));
+            } else {
+                proxy(distributionId, req);
+            }
+        });
         try {
             server.listen().toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
             return server;

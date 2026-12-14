@@ -19,11 +19,13 @@ import io.floci.aws.services.cloudfront.model.DistributionConfig;
 import io.floci.aws.services.cloudfront.model.Origin;
 import io.floci.aws.services.cloudfront.model.OriginAccessControl;
 import io.quarkus.vertx.http.HttpServer;
+import io.vertx.core.MultiMap;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpClientOptions;
 import io.vertx.core.http.HttpMethod;
+import io.vertx.core.http.HttpServerRequest;
 import io.vertx.core.http.RequestOptions;
 import io.vertx.core.net.SocketAddress;
 import jakarta.annotation.PostConstruct;
@@ -45,6 +47,7 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.StreamingOutput;
 import jakarta.ws.rs.core.UriInfo;
 import org.jboss.logging.Logger;
+import org.jboss.resteasy.reactive.server.jaxrs.HttpHeadersImpl;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -243,44 +246,24 @@ public class CloudFrontEdgeController {
 
         String normalizedPath = CloudFrontRequestRouter.normalizePath(URI.create("http://viewer.invalid" + uri).getPath());
         CacheBehaviorView behavior = matchBehavior(distribution, normalizedPath);
-        ObjectNode event = buildEvent(distribution, method, uri, query, headers);
+        Prepared prepared = prepare(distribution, behavior, method, uri, query, headers,
+                uriInfo.getRequestUri().getScheme());
+        return finish(distribution, behavior, method, uri, headers, body, uriInfo.getRequestUri().getScheme(), prepared);
+    }
 
-        CloudFrontFunction viewerRequest = resolveFunction(behavior.functionArn("viewer-request"));
-        CloudFrontFunctionRuntime.Execution execution = null;
-        if (viewerRequest != null) {
-            execution = runtime.execute(viewerRequest, event);
-            if (!execution.ok()) {
-                LOG.errorv("CloudFront Function {0} failed: {1}", viewerRequest.getName(), execution.error());
-                return edgeError(502, "The CloudFront Function failed: " + execution.error());
-            }
-            execution.logs().forEach(log -> LOG.debugv("cloudfront-function: {0}", log));
-            if (execution.isResponse()) {
-                Response response = servingController.applyEdgeResponse(distribution, uri, method, headers,
-                        uriInfo.getRequestUri().getScheme(), fromFunctionResponse(execution.output()), false);
-                return viewerResponse(distribution, behavior, response, event);
-            }
-            event.set("request", execution.output());
+    private Response finish(Distribution distribution, CacheBehaviorView behavior, String method, String uri,
+                            HttpHeaders headers, byte[] body, String scheme, Prepared prepared) {
+        if (prepared.response() != null) {
+            return prepared.response();
         }
-
+        ObjectNode event = prepared.event();
         JsonNode request = event.path("request");
-        CloudFrontResolvedOrigin resolved;
-        try {
-            resolved = resolveOrigin(distribution, behavior,
-                    execution != null ? execution.origin() : null,
-                    execution != null ? execution.originId() : null);
-        } catch (IllegalArgumentException | AwsException e) {
-            return edgeError(502, "Invalid CloudFront origin settings: " + e.getMessage());
-        }
-        if (resolved == null) {
-            return edgeError(502, "No origin is configured for this cache behavior.");
-        }
+        CloudFrontResolvedOrigin resolved = prepared.origin();
         Origin origin = resolved.origin();
 
         try {
-            Response response = forward(distribution, method, request, resolved, body,
-                    uriInfo.getRequestUri().getScheme());
-            response = servingController.applyEdgeResponse(distribution, uri, method, headers,
-                    uriInfo.getRequestUri().getScheme(), response, true);
+            Response response = forward(distribution, method, request, resolved, body, scheme);
+            response = servingController.applyEdgeResponse(distribution, uri, method, headers, scheme, response, true);
             return viewerResponse(distribution, behavior, response, event);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -290,6 +273,85 @@ public class CloudFrontEdgeController {
             return edgeError(502, "The origin " + origin.getDomainName()
                     + " is not reachable: " + cause);
         }
+    }
+
+    private record Prepared(ObjectNode event, CloudFrontResolvedOrigin origin, Response response) {
+        static Prepared answer(Response response) {
+            return new Prepared(null, null, response);
+        }
+    }
+
+    private Prepared prepare(Distribution distribution, CacheBehaviorView behavior, String method, String uri,
+                             String query, HttpHeaders headers, String scheme) {
+        ObjectNode event = buildEvent(distribution, method, uri, query, headers);
+
+        CloudFrontFunction viewerRequest = resolveFunction(behavior.functionArn("viewer-request"));
+        CloudFrontFunctionRuntime.Execution execution = null;
+        if (viewerRequest != null) {
+            execution = runtime.execute(viewerRequest, event);
+            if (!execution.ok()) {
+                LOG.errorv("CloudFront Function {0} failed: {1}", viewerRequest.getName(), execution.error());
+                return Prepared.answer(edgeError(502, "The CloudFront Function failed: " + execution.error()));
+            }
+            execution.logs().forEach(log -> LOG.debugv("cloudfront-function: {0}", log));
+            if (execution.isResponse()) {
+                Response response = servingController.applyEdgeResponse(distribution, uri, method, headers,
+                        scheme, fromFunctionResponse(execution.output()), false);
+                return Prepared.answer(viewerResponse(distribution, behavior, response, event));
+            }
+            event.set("request", execution.output());
+        }
+
+        CloudFrontResolvedOrigin resolved;
+        try {
+            resolved = resolveOrigin(distribution, behavior,
+                    execution != null ? execution.origin() : null,
+                    execution != null ? execution.originId() : null);
+        } catch (IllegalArgumentException | AwsException e) {
+            return Prepared.answer(edgeError(502, "Invalid CloudFront origin settings: " + e.getMessage()));
+        }
+        if (resolved == null) {
+            return Prepared.answer(edgeError(502, "No origin is configured for this cache behavior."));
+        }
+        return new Prepared(event, resolved, null);
+    }
+
+    public sealed interface WebSocketDecision permits WebSocketRequest, WebSocketResponse {}
+
+    public record WebSocketResponse(Response response) implements WebSocketDecision {}
+
+    public record WebSocketRequest(Origin origin, String path, String query, Map<String, String> headers,
+                                   URI localOrigin, String localTarget) implements WebSocketDecision {}
+
+    /** A handshake is a viewer GET. Only the tunnel owns the hop-by-hop upgrade fields. */
+    public WebSocketDecision prepareWebSocket(Distribution distribution, String normalized, String uri,
+                                              HttpServerRequest viewer) {
+        CacheBehaviorView behavior = matchBehavior(distribution, normalized);
+        if (behavior.functionArn("viewer-request") == null) {
+            return null;
+        }
+        MultiMap fields = MultiMap.caseInsensitiveMultiMap().addAll(viewer.headers());
+        fields.remove("Upgrade").remove("Connection");
+        HttpHeaders headers = new HttpHeadersImpl(fields);
+        Prepared prepared = prepare(distribution, behavior, "GET", uri, viewer.query(), headers, viewer.scheme());
+        // S3 serves the GET. Complete it here so the function runs only once.
+        if (prepared.response() != null || CloudFrontRequestRouter.isS3Origin(prepared.origin().origin())) {
+            return new WebSocketResponse(buffered(finish(distribution, behavior, "GET", uri, headers, null,
+                    viewer.scheme(), prepared)));
+        }
+        JsonNode request = prepared.event().path("request");
+        Origin origin = prepared.origin().origin();
+        String domain = origin.getDomainName();
+        URI localOrigin = null;
+        String localTarget = null;
+        if (CloudFrontServingController.isLocalDevOrigin(domain)) {
+            int port = URI.create("http://" + domain).getPort();
+            localOrigin = URI.create(originScheme(origin, port, viewer.scheme()) + "://" + domain);
+            localTarget = reachableHost(localOrigin.getHost());
+        }
+        String query = serializeQuerystring(request.path("querystring"));
+        return new WebSocketRequest(origin, request.path("uri").asText("/"),
+                query.isEmpty() ? null : query.substring(1), requestHeaders(request, true), localOrigin, localTarget);
     }
 
     private static String rawEdgePath(UriInfo uriInfo, String distributionId, String fallback) {
@@ -484,6 +546,21 @@ public class CloudFrontEdgeController {
 
     // ── Origin forwarding ─────────────────────────────────────────────────────
 
+    private static Map<String, String> requestHeaders(JsonNode request, boolean includeHost) {
+        Map<String, String> outboundHeaders = new LinkedHashMap<>();
+        request.path("headers").fields().forEachRemaining(entry -> {
+            String name = entry.getKey().toLowerCase(Locale.ROOT);
+            if (!HOP_BY_HOP.contains(name) || (includeHost && name.equals("host"))) {
+                outboundHeaders.put(name, entry.getValue().path("value").asText(""));
+            }
+        });
+        String cookie = serializeCookies(request.path("cookies"));
+        if (!cookie.isEmpty()) {
+            outboundHeaders.put("cookie", cookie);
+        }
+        return outboundHeaders;
+    }
+
     private Response forward(Distribution distribution, String method, JsonNode request,
                              CloudFrontResolvedOrigin resolved, byte[] body, String viewerScheme) throws Exception {
         Origin origin = resolved.origin();
@@ -503,17 +580,7 @@ public class CloudFrontEdgeController {
         String forwardUri = CloudFrontRequestRouter.resolveForwardUri(origin.getOriginPath(), uri,
                 distribution.getConfig().getDefaultRootObject());
         String query = serializeQuerystring(request.path("querystring"));
-        Map<String, String> outboundHeaders = new LinkedHashMap<>();
-        request.path("headers").fields().forEachRemaining(entry -> {
-            String name = entry.getKey().toLowerCase(Locale.ROOT);
-            if (!HOP_BY_HOP.contains(name)) {
-                outboundHeaders.put(name, entry.getValue().path("value").asText(""));
-            }
-        });
-        String cookie = serializeCookies(request.path("cookies"));
-        if (!cookie.isEmpty()) {
-            outboundHeaders.put("cookie", cookie);
-        }
+        Map<String, String> outboundHeaders = requestHeaders(request, false);
         if (CloudFrontRequestRouter.isS3Origin(origin) && List.of("GET", "HEAD", "OPTIONS").contains(method)) {
             return buffered(servingController.serveEdgeS3Origin(distribution, resolved, uri, method, outboundHeaders));
         }
