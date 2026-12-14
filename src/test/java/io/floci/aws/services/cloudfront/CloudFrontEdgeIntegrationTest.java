@@ -136,11 +136,19 @@ class CloudFrontEdgeIntegrationTest {
     }
 
     private String createDistribution(String callerReference, String functionArn) {
+        return createDistribution(callerReference, functionArn, null);
+    }
+
+    private String createDistribution(String callerReference, String functionArn, String alias) {
+        String aliases = alias == null ? "" : """
+                <Aliases><Quantity>1</Quantity><Items><CNAME>%s</CNAME></Items></Aliases>
+                """.formatted(alias);
         String body = given()
                 .contentType("application/xml")
                 .body("""
                         <DistributionConfig xmlns="%s">
                           <CallerReference>%s</CallerReference>
+                          %s
                           <Enabled>true</Enabled>
                           <Comment>edge test</Comment>
                           <Origins>
@@ -171,7 +179,7 @@ class CloudFrontEdgeIntegrationTest {
                             </FunctionAssociations>
                           </DefaultCacheBehavior>
                         </DistributionConfig>
-                        """.formatted(NS, callerReference, functionArn))
+                        """.formatted(NS, callerReference, aliases, functionArn))
                 .when()
                 .post("/2020-05-31/distribution")
                 .then()
@@ -209,13 +217,8 @@ class CloudFrontEdgeIntegrationTest {
                 .body(equalTo("hello /greet/me"));
     }
 
-    /**
-     * A client addressing the distribution's own {@code *.cloudfront.net}
-     * hostname reaches the edge, the same way the S3-website and execute-api
-     * virtual-host filters work.
-     */
     @Test
-    void routesTheDistributionDomainName() {
+    void routesTheDistributionDomainNameAndLocalhostAlias() {
         String kvsArn = createKeyValueStore("edge-host-kvs", "greeting", "by-host");
         Function function = createFunction("edge-host-fn", """
                 import cf from "cloudfront";
@@ -228,16 +231,18 @@ class CloudFrontEdgeIntegrationTest {
                   };
                 }
                 """, kvsArn);
-        String distributionId = createDistribution("edge-host", function.arn());
-        String domainName = distributionId + ".cloudfront.net";
+        String alias = "myapp.example.localhost";
+        String distributionId = createDistribution("edge-host", function.arn(), alias);
 
-        given()
-                .header("Host", domainName)
-                .when()
-                .get("/anything")
-                .then()
-                .statusCode(200)
-                .body(equalTo("by-host " + domainName));
+        for (String host : List.of(distributionId + ".cloudfront.net", alias)) {
+            given()
+                    .header("Host", host)
+                    .when()
+                    .get("/anything")
+                    .then()
+                    .statusCode(200)
+                    .body(equalTo("by-host " + host));
+        }
     }
 
     /**
