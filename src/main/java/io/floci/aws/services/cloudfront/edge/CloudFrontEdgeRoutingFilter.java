@@ -1,5 +1,6 @@
 package io.floci.aws.services.cloudfront.edge;
 
+import io.floci.aws.services.cloudfront.CloudFrontDistributionFilter;
 import io.floci.aws.services.cloudfront.CloudFrontService;
 import io.floci.aws.services.cloudfront.model.Distribution;
 import jakarta.annotation.Priority;
@@ -23,9 +24,8 @@ import java.net.URI;
  * internal route, and the original Host stays on the request so the edge can
  * build a faithful event object.
  *
- * <p>Runs before {@link io.floci.aws.services.s3.S3VirtualHostFilter}
- * (which is unprioritized) so a distribution domain is never mistaken for a
- * virtual-hosted bucket.
+ * <p>Marks routed requests so {@link io.floci.aws.services.s3.S3VirtualHostFilter}
+ * leaves aliases such as {@code app.localhost} on the edge route.
  */
 @Provider
 @PreMatching
@@ -76,6 +76,7 @@ public class CloudFrontEdgeRoutingFilter implements ContainerRequestFilter {
                 .replacePath(EDGE_PREFIX + "/" + distribution.getId() + path)
                 .build();
         LOG.debugv("Routing CloudFront Host {0}{1} -> {2}", host, path, rewritten.getPath());
+        requestContext.setProperty(CloudFrontDistributionFilter.ROUTED_PROPERTY, Boolean.TRUE);
         requestContext.setRequestUri(rewritten);
     }
 
