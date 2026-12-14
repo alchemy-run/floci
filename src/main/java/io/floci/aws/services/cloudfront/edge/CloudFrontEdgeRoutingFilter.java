@@ -58,13 +58,18 @@ public class CloudFrontEdgeRoutingFilter implements ContainerRequestFilter {
         if (path.startsWith(EDGE_PREFIX) || path.startsWith("/2020-05-31/") || path.startsWith("/_floci/")) {
             return;
         }
-        String host = resolveHost(requestContext.getHeaderString("Host"), original);
+        String hostHeader = requestContext.getHeaderString("Host");
+        String host = resolveHost(hostHeader, original);
         if (host == null) {
             return;
         }
         Distribution distribution = service.get().findDistributionByHost(stripPort(host));
         if (distribution == null || !requiresEdgeExecution(distribution)) {
             return;
+        }
+        if (hostHeader == null || hostHeader.isBlank()) {
+            // Preserve HTTP/2 :authority for the function event before the rewrite replaces it with localhost.
+            requestContext.getHeaders().putSingle("Host", host);
         }
         URI rewritten = UriBuilder.fromUri(original)
                 .host("localhost")
