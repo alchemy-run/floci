@@ -5,8 +5,14 @@ import io.floci.aws.services.iam.IamService;
 import io.floci.aws.services.s3.S3Service;
 import io.floci.aws.testing.PartitionCleanup;
 import io.quarkus.test.junit.QuarkusTest;
+import io.restassured.RestAssured;
 import io.restassured.response.ExtractableResponse;
 import io.restassured.response.Response;
+import io.vertx.core.Vertx;
+import io.vertx.core.http.HttpServerOptions;
+import io.vertx.core.http.UpgradeRejectedException;
+import io.vertx.core.http.WebSocket;
+import io.vertx.core.http.WebSocketConnectOptions;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -23,17 +29,22 @@ import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+import static io.floci.aws.testing.AlbFixtures.exchange;
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -48,6 +59,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CloudFrontEdgeIntegrationTest {
 
     private static final String NS = "http://cloudfront.amazonaws.com/doc/2020-05-31/";
+
+    @Inject
+    Vertx vertx;
 
     @Inject
     S3Service s3Service;
@@ -136,10 +150,10 @@ class CloudFrontEdgeIntegrationTest {
     }
 
     private String createDistribution(String callerReference, String functionArn) {
-        return createDistribution(callerReference, functionArn, null);
+        return createDistribution(callerReference, functionArn, "", null);
     }
 
-    private String createDistribution(String callerReference, String functionArn, String alias) {
+    private String createDistribution(String callerReference, String functionArn, String policies, String alias) {
         String aliases = alias == null ? "" : """
                 <Aliases><Quantity>1</Quantity><Items><CNAME>%s</CNAME></Items></Aliases>
                 """.formatted(alias);
@@ -168,6 +182,7 @@ class CloudFrontEdgeIntegrationTest {
                           <DefaultCacheBehavior>
                             <TargetOriginId>default</TargetOriginId>
                             <ViewerProtocolPolicy>allow-all</ViewerProtocolPolicy>
+                            %s
                             <FunctionAssociations>
                               <Quantity>1</Quantity>
                               <Items>
@@ -179,7 +194,7 @@ class CloudFrontEdgeIntegrationTest {
                             </FunctionAssociations>
                           </DefaultCacheBehavior>
                         </DistributionConfig>
-                        """.formatted(NS, callerReference, aliases, functionArn))
+                        """.formatted(NS, callerReference, aliases, policies, functionArn))
                 .when()
                 .post("/2020-05-31/distribution")
                 .then()
@@ -189,6 +204,77 @@ class CloudFrontEdgeIntegrationTest {
                 .body(containsString("<EventType>viewer-request</EventType>"))
                 .extract().body().asString();
         return firstElement(body, "Id");
+    }
+
+    @Test
+    @Timeout(30)
+    void routesWebSocketHandshakesThroughViewerRequestOnBothListeners() throws Exception {
+        AtomicInteger hits = new AtomicInteger();
+        // The HTTP fixtures above use the JDK server and client. Vert.x handles WebSocket upgrades.
+        io.vertx.core.http.HttpServer origin = vertx.createHttpServer(
+                        new HttpServerOptions().setWebSocketSubProtocols(List.of("vite-hmr")))
+                .requestHandler(request -> {
+                    hits.incrementAndGet();
+                    String route = request.getHeader("Host") + request.uri() + ":" + request.getHeader("X-Site");
+                    request.toWebSocket().onSuccess(socket -> socket.textMessageHandler(
+                            text -> socket.writeTextMessage(route + ":" + text)));
+                }).listen(0, "127.0.0.1").toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS);
+        io.vertx.core.http.HttpClient client = vertx.createHttpClient();
+        String name = "edge-websocket-kvs";
+        try {
+            String kvs = createKeyValueStore(name, "site", "127.0.0.1:" + origin.actualPort());
+            Function function = createFunction("edge-websocket", """
+                    import cf from "cloudfront";
+                    async function handler(event) {
+                      var request = event.request;
+                      if (request.headers.upgrade || request.headers.connection) return { statusCode: 400 };
+                      if (request.uri === "/deny") {
+                        return { statusCode: 403, body: { encoding: "text", data: "denied" } };
+                      }
+                      cf.updateRequestOrigin({ domainName: await cf.kvs().get("site") });
+                      request.uri = "/hmr";
+                      request.headers["x-site"] = { value: "web" };
+                      return request;
+                    }
+                    """, kvs);
+            String id = createDistribution("edge-websocket", function.arn(), """
+                    <CachePolicyId>4135ea2d-6df8-44a3-9df3-4b5a84be39ad</CachePolicyId>
+                    <OriginRequestPolicyId>b689b0a8-53d0-40ab-baf2-68738e2966ac</OriginRequestPolicyId>
+                    """, null);
+            try {
+                for (int port : List.of(RestAssured.port, assignedPort(id))) {
+                    WebSocketConnectOptions options = new WebSocketConnectOptions()
+                            .setHost("127.0.0.1").setPort(port).setURI("/?token=abc")
+                            .addSubProtocol("vite-hmr");
+                    if (port == RestAssured.port) {
+                        options.putHeader("Host", id + ".cloudfront.net");
+                    }
+                    WebSocket socket = client.webSocket(options).toCompletionStage().toCompletableFuture()
+                            .get(5, TimeUnit.SECONDS);
+                    try {
+                        assertEquals("vite-hmr", socket.subProtocol());
+                        assertEquals("127.0.0.1:" + origin.actualPort() + "/hmr?token=abc:web:ping",
+                                exchange(socket, "ping"));
+                    } finally {
+                        socket.close();
+                    }
+                    options.setURI("/deny");
+                    ExecutionException failure = assertThrows(ExecutionException.class, () ->
+                            client.webSocket(options).toCompletionStage().toCompletableFuture().get(5, TimeUnit.SECONDS));
+                    UpgradeRejectedException refused = assertInstanceOf(UpgradeRejectedException.class, failure.getCause());
+                    assertEquals(403, refused.getStatus());
+                    assertEquals("denied", refused.getBody().toString());
+                }
+                assertEquals(2, hits.get());
+            } finally {
+                deleteDistribution(id);
+                deleteFunction(function);
+                deleteKeyValueStore(name);
+            }
+        } finally {
+            client.close();
+            origin.close();
+        }
     }
 
     @Test
@@ -232,7 +318,7 @@ class CloudFrontEdgeIntegrationTest {
                 }
                 """, kvsArn);
         String alias = "myapp.example.localhost";
-        String distributionId = createDistribution("edge-host", function.arn(), alias);
+        String distributionId = createDistribution("edge-host", function.arn(), "", alias);
 
         for (String host : List.of(distributionId + ".cloudfront.net", alias)) {
             given()

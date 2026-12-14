@@ -1,6 +1,7 @@
 package io.floci.aws.config;
 
 import io.floci.aws.services.cloudfront.CloudFrontService;
+import io.floci.aws.services.cloudfront.model.CloudFrontFunction;
 import io.floci.aws.services.cloudfront.model.DefaultCacheBehavior;
 import io.floci.aws.services.cloudfront.model.Distribution;
 import io.floci.aws.services.cloudfront.model.DistributionConfig;
@@ -71,6 +72,35 @@ class TlsHttp2HostRoutingIntegrationTest {
     final PartitionCleanup cleanup = new PartitionCleanup();
 
     @Test
+    void cloudFrontViewerRequestFunctionReceivesTheHttp2AuthorityAsHost() throws Exception {
+        String name = "echo-host-" + Long.toString(System.nanoTime(), 36);
+        CloudFrontFunction function = new CloudFrontFunction();
+        function.setName(name);
+        function.setRuntime("cloudfront-js-2.0");
+        function.setFunctionCode("""
+                async function handler(event) {
+                  return {
+                    statusCode: 200,
+                    body: { encoding: "text", data: event.request.headers.host.value }
+                  };
+                }
+                """);
+        String etag = cloudFrontService.createFunction(function).getEtag();
+        cleanup.register(() -> cloudFrontService.deleteFunction(name, etag));
+        cloudFrontService.publishFunction(name, etag);
+
+        DefaultCacheBehavior behavior = new DefaultCacheBehavior();
+        behavior.setFunctionAssociations(List.of(Map.of(
+                "EventType", "viewer-request", "FunctionARN", "arn:aws:cloudfront::000000000000:function/" + name)));
+        String id = createDistribution("unused", behavior);
+        String host = id.toLowerCase(Locale.ROOT) + ".cloudfront.localhost.floci.io";
+        Http2Response response = getOverHttp2(host, "/");
+        assertEquals(HttpVersion.HTTP_2, response.version());
+        assertEquals(200, response.status(), response.body());
+        assertEquals(host + ":" + sslPort, response.body());
+    }
+
+    @Test
     void cloudFrontServesACannedSignedUrlOnEachLocalDeliveryHost() throws Exception {
         String suffix = Long.toString(System.nanoTime(), 36);
         String bucket = "cf-h2-" + suffix;
@@ -101,27 +131,12 @@ class TlsHttp2HostRoutingIntegrationTest {
         cleanup.register(() -> cloudFrontService.deleteKeyGroup(keyGroupId,
                 cloudFrontService.getKeyGroup(keyGroupId).getEtag()));
 
-        Origin origin = new Origin();
-        origin.setId("o");
-        origin.setDomainName(bucket + ".s3." + REGION + ".amazonaws.com");
-        origin.setS3OriginConfig(new LinkedHashMap<>(Map.of("OriginAccessIdentity", "")));
         DefaultCacheBehavior behavior = new DefaultCacheBehavior();
-        behavior.setTargetOriginId("o");
-        behavior.setViewerProtocolPolicy("allow-all");
         behavior.setTrustedKeyGroups(List.of(keyGroup.getId()));
-        DistributionConfig config = new DistributionConfig();
-        config.setEnabled(true);
-        config.setOrigins(List.of(origin));
-        config.setDefaultCacheBehavior(behavior);
-        Distribution distribution = new Distribution();
-        distribution.setConfig(config);
-        distribution = cloudFrontService.createDistribution(distribution, Map.of());
-        String distributionId = distribution.getId();
-        // The test owns the distribution, so it skips the disable-then-delete round trip.
-        cleanup.register(() -> cloudFrontService.removeDistribution(distributionId));
+        String distributionId = createDistribution(bucket, behavior);
 
         // A browser sends the host in lower case, and a canned policy signs the port too.
-        String id = distribution.getId().toLowerCase(Locale.ROOT);
+        String id = distributionId.toLowerCase(Locale.ROOT);
         for (String host : List.of(id + ".cloudfront.localhost.floci.io", id + ".cloudfront.localhost")) {
             long expires = Instant.now().getEpochSecond() + 3600;
             String policy = "{\"Statement\":[{\"Resource\":\"https://" + host + ":" + sslPort
@@ -136,6 +151,26 @@ class TlsHttp2HostRoutingIntegrationTest {
             assertEquals(200, response.status(), host + " " + response.body());
             assertEquals("H2-" + suffix, response.body());
         }
+    }
+
+    private String createDistribution(String bucket, DefaultCacheBehavior behavior) {
+        Origin origin = new Origin();
+        origin.setId("o");
+        origin.setDomainName(bucket + ".s3." + REGION + ".amazonaws.com");
+        origin.setS3OriginConfig(new LinkedHashMap<>(Map.of("OriginAccessIdentity", "")));
+        behavior.setTargetOriginId("o");
+        behavior.setViewerProtocolPolicy("allow-all");
+        DistributionConfig config = new DistributionConfig();
+        config.setEnabled(true);
+        config.setOrigins(List.of(origin));
+        config.setDefaultCacheBehavior(behavior);
+        Distribution distribution = new Distribution();
+        distribution.setConfig(config);
+        distribution = cloudFrontService.createDistribution(distribution, Map.of());
+        String distributionId = distribution.getId();
+        // The test owns the distribution, so it skips the disable-then-delete round trip.
+        cleanup.register(() -> cloudFrontService.removeDistribution(distributionId));
+        return distributionId;
     }
 
     @Test

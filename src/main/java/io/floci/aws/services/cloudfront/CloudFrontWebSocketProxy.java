@@ -3,8 +3,11 @@ package io.floci.aws.services.cloudfront;
 import io.floci.aws.core.common.RequestHost;
 import io.floci.aws.core.common.ServiceConfigAccess;
 import io.floci.aws.core.common.WebSocketUpgrades;
+import io.floci.aws.services.cloudfront.edge.CloudFrontEdgeController;
+import io.floci.aws.services.cloudfront.model.Distribution;
 import io.vertx.core.MultiMap;
 import io.vertx.core.Vertx;
+import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpClientOptions;
 import io.vertx.core.http.HttpClientRequest;
@@ -21,6 +24,7 @@ import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
+import jakarta.ws.rs.core.Response;
 import org.jboss.logging.Logger;
 
 import java.net.URI;
@@ -28,6 +32,7 @@ import java.time.Duration;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /**
  * Tunnels a viewer's WebSocket connection through a CloudFront distribution to its custom origin, as
@@ -51,6 +56,7 @@ public class CloudFrontWebSocketProxy {
             "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
             "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade");
 
+    private final CloudFrontEdgeController edge;
     private final CloudFrontService service;
     private final CloudFrontServingController servingController;
     private final ServiceConfigAccess serviceConfigAccess;
@@ -59,7 +65,8 @@ public class CloudFrontWebSocketProxy {
 
     @Inject
     public CloudFrontWebSocketProxy(CloudFrontService service, CloudFrontServingController servingController,
-                                    ServiceConfigAccess serviceConfigAccess, Vertx vertx) {
+                                    ServiceConfigAccess serviceConfigAccess, Vertx vertx, CloudFrontEdgeController edge) {
+        this.edge = edge;
         this.service = service;
         this.servingController = servingController;
         this.serviceConfigAccess = serviceConfigAccess;
@@ -89,23 +96,53 @@ public class CloudFrontWebSocketProxy {
             context.next();
             return;
         }
-        String host = RequestHost.of(request);
-        if (host == null || service.findByHost(host) == null) {
+        Distribution distribution = service.findByHost(RequestHost.of(request));
+        if (distribution == null) {
             context.next();
             return;
         }
+        handle(request, () -> distribution, context::next);
+    }
+
+    /** The edge listener already knows the distribution, regardless of the viewer's Host. */
+    public void handleEdge(HttpServerRequest request, String distributionId, Runnable fallback) {
+        if (!serviceConfigAccess.isEnabled("cloudfront")) {
+            fallback.run();
+            return;
+        }
+        handle(request, () -> service.getDistribution(distributionId), fallback);
+    }
+
+    private void handle(HttpServerRequest request, Supplier<Distribution> distribution, Runnable fallback) {
         request.pause();
-        // Resolving the origin reads policies and the origin's DNS, so it runs off the event loop.
-        vertx.<CloudFrontServingController.WebSocketOrigin>executeBlocking(
-                        () -> servingController.webSocketOrigin(request), false)
+        // Function execution, policy lookups and origin DNS must run off the event loop.
+        vertx.executeBlocking(() -> servingController.webSocketOrigin(request, distribution.get(), edge), false)
                 .onComplete(result -> {
                     if (result.failed() || result.result() == null) {
                         request.resume();
-                        context.next();
-                        return;
+                        fallback.run();
+                    } else if (result.result() instanceof CloudFrontServingController.ViewerResponse answer) {
+                        request.resume();
+                        respond(request.response(), answer.response());
+                    } else if (result.result() instanceof CloudFrontServingController.WebSocketOrigin origin) {
+                        tunnel(request, origin);
                     }
-                    tunnel(request, result.result());
                 });
+    }
+
+    private static void respond(HttpServerResponse viewer, Response response) {
+        viewer.setStatusCode(response.getStatus());
+        response.getStringHeaders().forEach((name, values) -> {
+            if (!HOP_BY_HOP_HEADERS.contains(name.toLowerCase(Locale.ROOT))) {
+                viewer.putHeader(name, values);
+            }
+        });
+        Object entity = response.getEntity();
+        if (entity instanceof byte[] bytes) {
+            viewer.end(Buffer.buffer(bytes));
+        } else {
+            viewer.end(entity == null ? "" : entity.toString());
+        }
     }
 
     private void tunnel(HttpServerRequest request, CloudFrontServingController.WebSocketOrigin origin) {

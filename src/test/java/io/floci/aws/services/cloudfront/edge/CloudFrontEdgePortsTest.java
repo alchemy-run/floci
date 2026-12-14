@@ -173,7 +173,7 @@ class CloudFrontEdgePortsTest {
             try (ServerSocket reservation = new ServerSocket(0)) {
                 port = reservation.getLocalPort();
             }
-            ports = new CloudFrontEdgePorts(config(port), vertx, gateway);
+            ports = new CloudFrontEdgePorts(config(port), vertx, gateway, null);
             ports.init();
             assertEquals(port, ports.bind("generation-0"));
 
@@ -223,7 +223,7 @@ class CloudFrontEdgePortsTest {
         when(first.listen()).thenReturn(Future.succeededFuture(first));
         when(second.listen()).thenReturn(Future.succeededFuture(second));
         when(first.close()).thenReturn(close.future());
-        CloudFrontEdgePorts ports = new CloudFrontEdgePorts(config(PORT), vertx, null);
+        CloudFrontEdgePorts ports = new CloudFrontEdgePorts(config(PORT), vertx, null, null);
         assertEquals(PORT, ports.bind("first"));
         return new Fixture(ports, vertx, first, second, close);
     }
