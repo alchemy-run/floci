@@ -10,6 +10,10 @@ import io.floci.aws.services.apigateway.ApiGatewayExecuteApiHostFilter;
 import io.floci.aws.services.apigateway.ApiGatewayService;
 import io.floci.aws.services.apigatewayv2.ApiGatewayV2Service;
 import io.floci.aws.services.cloudfront.CloudFrontResolvedOrigin.AccessControl;
+import io.floci.aws.services.cloudfront.edge.CloudFrontEdgeController;
+import io.floci.aws.services.cloudfront.edge.CloudFrontEdgeController.WebSocketDecision;
+import io.floci.aws.services.cloudfront.edge.CloudFrontEdgeController.WebSocketRequest;
+import io.floci.aws.services.cloudfront.edge.CloudFrontEdgeController.WebSocketResponse;
 import io.floci.aws.services.cloudfront.model.CloudFrontOriginAccessIdentity;
 import io.floci.aws.services.cloudfront.model.Distribution;
 import io.floci.aws.services.cloudfront.model.DistributionConfig;
@@ -909,17 +913,7 @@ public class CloudFrontServingController {
         // Origin custom headers: CloudFront adds these to every request it forwards to the origin
         // (overriding any same-named viewer header), which is how a distribution restricts an origin
         // to CloudFront-only traffic via a shared secret header.
-        Map<String, String> originHeaders = new LinkedHashMap<>();
-        List<Map<String, String>> customHeaders = origin.getCustomHeaders();
-        if (customHeaders != null) {
-            for (Map<String, String> header : customHeaders) {
-                String name = header.get("HeaderName");
-                String value = header.get("HeaderValue");
-                if (name != null && value != null) {
-                    originHeaders.put(name, value);
-                }
-            }
-        }
+        Map<String, String> originHeaders = customHeaders(origin);
         if (executeApiHost != null) {
             originHeaders.put("Host", executeApiHost);
         }
@@ -938,6 +932,25 @@ public class CloudFrontServingController {
         return new CustomOriginTarget(target, inProcess ? flociClient : httpClient, originHeaders, null);
     }
 
+    private static Map<String, String> customHeaders(Origin origin) {
+        Map<String, String> originHeaders = new LinkedHashMap<>();
+        List<Map<String, String>> customHeaders = origin.getCustomHeaders();
+        if (customHeaders != null) {
+            for (Map<String, String> header : customHeaders) {
+                String name = header.get("HeaderName");
+                String value = header.get("HeaderValue");
+                if (name != null && value != null) {
+                    originHeaders.put(name, value);
+                }
+            }
+        }
+        return originHeaders;
+    }
+
+    sealed interface Handshake permits WebSocketOrigin, ViewerResponse {}
+
+    record ViewerResponse(Response response) implements Handshake {}
+
     /**
      * A custom origin a viewer's WebSocket handshake is tunneled to: the URI and the address it
      * resolved to, the headers the origin request carries before the upgrade fields, and the origin's
@@ -946,7 +959,7 @@ public class CloudFrontServingController {
     record WebSocketOrigin(URI uri, InetAddress address,
                            List<CloudFrontOriginRequestBuilder.Header> headers,
                            Duration connectTimeout, Duration responseTimeout,
-                           Duration responseCompletionTimeout) {
+                           Duration responseCompletionTimeout) implements Handshake {
     }
 
     /**
@@ -957,9 +970,9 @@ public class CloudFrontServingController {
      * distribution, a refused method or signature, an S3 origin, or a custom origin that cannot be
      * asked. Reads the request's headers only, so it can run off the event loop.
      */
-    WebSocketOrigin webSocketOrigin(HttpServerRequest request) {
+    Handshake webSocketOrigin(HttpServerRequest request, Distribution dist, CloudFrontEdgeController edge) {
+        WebSocketRequest rewritten = null;
         try {
-            Distribution dist = service.findByHost(RequestHost.of(request));
             DistributionConfig config = dist != null ? dist.getConfig() : null;
             if (config == null || !config.isEnabled()) {
                 return null;
@@ -974,32 +987,65 @@ public class CloudFrontServingController {
                     && !verifySignedRequest(dist, request, rawViewerPath, trustedKeyGroups).allowed()) {
                 return null;
             }
-            Origin origin = CloudFrontRequestRouter.findOrigin(config,
+            WebSocketDecision decision = edge.prepareWebSocket(dist, normalized, rawViewerPath, request);
+            if (decision instanceof WebSocketResponse answer) {
+                return new ViewerResponse(answer.response());
+            }
+            if (decision instanceof WebSocketRequest updated) {
+                rewritten = updated;
+            }
+            Origin origin = rewritten != null ? rewritten.origin() : CloudFrontRequestRouter.findOrigin(config,
                     CloudFrontRequestRouter.matchTargetOriginId(config, normalized));
             if (origin == null || CloudFrontRequestRouter.isS3Origin(origin)) {
                 return null;
             }
             String viewerScheme = request.scheme();
-            String forwardUri = CloudFrontRequestRouter.resolveForwardUri(
-                    origin.getOriginPath(), rawViewerPath, config.getDefaultRootObject());
-            CloudFrontOriginRequestBuilder.OriginRequest originRequest =
-                    CloudFrontOriginRequestBuilder.build(viewerRequest(request, "GET", viewerScheme),
-                            forwarding(config, normalized), dist.getDomainName());
+            String forwardUri = CloudFrontRequestRouter.resolveForwardUri(origin.getOriginPath(),
+                    rewritten != null ? rewritten.path() : rawViewerPath, config.getDefaultRootObject());
+            CloudFrontOriginRequestBuilder.ViewerRequest viewer = viewerRequest(request, "GET", viewerScheme);
+            if (rewritten != null) {
+                List<CloudFrontOriginRequestBuilder.Header> headers = rewritten.headers().entrySet().stream()
+                        .map(h -> new CloudFrontOriginRequestBuilder.Header(h.getKey(), h.getValue())).toList();
+                viewer = new CloudFrontOriginRequestBuilder.ViewerRequest("GET", headers,
+                        stripCloudFrontSigningParams(rewritten.query()), viewer.clientAddress(), viewer.clientPort(),
+                        viewerScheme, viewer.httpVersion());
+            }
+            CloudFrontOriginRequestBuilder.OriginRequest originRequest = CloudFrontOriginRequestBuilder.build(
+                    viewer, forwarding(config, normalized), dist.getDomainName());
+            if (rewritten != null && rewritten.localTarget() != null) {
+                String domain = origin.getDomainName();
+                URI uri = buildCustomOriginUri(rewritten.localOrigin().getScheme(), domain,
+                        rewritten.localOrigin().getPort(), forwardUri, originRequest.rawQuery());
+                try (CloudFrontOriginHttpClient local =
+                             CloudFrontOriginHttpClient.forLocalDevOrigin(domain, rewritten.localTarget())) {
+                    return webSocketTarget(origin, uri, local.resolve(rewritten.localTarget()), originRequest,
+                            customHeaders(origin));
+                }
+            }
             CustomOriginTarget target = customOriginTarget(dist, origin, forwardUri, originRequest,
                     viewerScheme, request.localAddress());
             if (target.refusal() != null) {
-                return null;
+                return rewritten == null ? null : new ViewerResponse(toResponse(target.refusal(), true, null));
             }
             InetAddress address = target.client().resolve(target.uri().getHost());
-            CloudFrontOriginHttpClient.OriginTimeouts timeouts = originTimeouts(origin);
-            return new WebSocketOrigin(target.uri(), address,
-                    CloudFrontOriginHttpClient.originRequestHeaders(originRequest.headers(), target.originHeaders()),
-                    timeouts.connectTimeout(), timeouts.responseTimeout(), timeouts.responseCompletionTimeout());
+            return webSocketTarget(origin, target.uri(), address, originRequest, target.originHeaders());
         } catch (IOException | RuntimeException e) {
+            if (rewritten != null) {
+                return new ViewerResponse(textError(502, "Bad Gateway."));
+            }
             // The ordinary GET meets the same failure and answers it as CloudFront does.
             LOG.debugv("CloudFront answers a WebSocket handshake as a GET: {0}", e.getClass().getSimpleName());
             return null;
         }
+    }
+
+    private WebSocketOrigin webSocketTarget(Origin origin, URI uri, InetAddress address,
+                                            CloudFrontOriginRequestBuilder.OriginRequest originRequest,
+                                            Map<String, String> originHeaders) {
+        CloudFrontOriginHttpClient.OriginTimeouts timeouts = originTimeouts(origin);
+        return new WebSocketOrigin(uri, address,
+                CloudFrontOriginHttpClient.originRequestHeaders(originRequest.headers(), originHeaders),
+                timeouts.connectTimeout(), timeouts.responseTimeout(), timeouts.responseCompletionTimeout());
     }
 
     /** Whether the origin's access control is always-amz-auth, the one a Web Function origin is signed under. */
