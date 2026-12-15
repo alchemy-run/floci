@@ -82,7 +82,7 @@ results storage.
 ## How it works
 
 1. **Literal SELECT fast path**: `SELECT <integer>` (optional `AS alias`) completes in-process: writes a header+value CSV, caches the `ResultSet`, and marks `SUCCEEDED` without starting DuckDB. Alchemy's first `/select-one` after deploy used to 5xx while the sidecar cold-started.
-2. **Lazy sidecar start**: On the first non-literal `StartQueryExecution` call, Floci checks for a local `floci/floci-duck:latest` image and starts the container. Subsequent queries reuse the running container.
+2. **Lazy sidecar start**: On the first non-literal `StartQueryExecution` call, Floci checks for a local `floci/floci-duck:0.4.3` image and starts the container. Subsequent queries reuse the running container.
 3. **Glue DDL injection**: Floci reads every Glue database/table and generates `CREATE SCHEMA` plus `CREATE OR REPLACE VIEW` statements. Views are created as `database.table` (so `SELECT COUNT(*) FROM alchemy_athena_e2e.people` works) and also unqualified for the `QueryExecutionContext` database. CSV tables use Glue column names with `header = false` unless `skip.header.line.count` / `has_header` is set : matching Hive/Athena. Listed S3 objects under the table prefix are unioned; if none exist yet the prefix glob is used. Parquet/JSON still use `read_parquet` / `read_json_auto`.
 4. **Query execution**: The user's SQL is wrapped in `COPY (...) TO 's3://...' (FORMAT CSV, HEADER)` and executed. Results are written directly to the output S3 path.
 5. **Results retrieval**: `GetQueryResults` reads the CSV back from S3 and returns it in the standard Athena `ResultSet` shape.
@@ -105,7 +105,7 @@ For every other table, the DuckDB read function is chosen from the Glue table's 
 | Property | Default | Description |
 |---|---|---|
 | `FLOCI_SERVICES_ATHENA_MOCK` | `false` | Set to `true` to disable DuckDB execution: queries immediately succeed with empty results |
-| `FLOCI_SERVICES_DUCK_DEFAULT_IMAGE` | `floci/floci-duck:latest` | DuckDB sidecar image pulled on first use |
+| `FLOCI_SERVICES_DUCK_DEFAULT_IMAGE` | `floci/floci-duck:0.4.3` | DuckDB sidecar image pulled on first use |
 | `FLOCI_SERVICES_DUCK_URL` | *(unset)* | Point to an existing floci-duck instance and skip container management |
 | `FLOCI_SERVICES_DUCK_STARTUP_TIMEOUT_SECONDS` | `120` | How long a started floci-duck container has to answer its health check |
 
