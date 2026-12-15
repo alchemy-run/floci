@@ -839,8 +839,8 @@ public class CloudFrontEdgeController {
             cookies.set(name, value);
             return;
         }
-        var multiValue = existing.has("multiValue")
-                ? (com.fasterxml.jackson.databind.node.ArrayNode) existing.get("multiValue")
+        ArrayNode multiValue = existing.has("multiValue")
+                ? (ArrayNode) existing.get("multiValue")
                 : existing.putArray("multiValue");
         if (multiValue.isEmpty()) {
             ObjectNode first = multiValue.addObject().put("value", existing.path("value").asText(""));
