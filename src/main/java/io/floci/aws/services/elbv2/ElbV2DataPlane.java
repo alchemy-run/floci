@@ -32,6 +32,7 @@ import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpClientOptions;
+import io.vertx.core.http.HttpClientRequest;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.http.HttpServerRequest;
@@ -1579,6 +1580,9 @@ public class ElbV2DataPlane {
                     }
                     AtomicBoolean responseStarted = new AtomicBoolean();
                     AtomicBoolean requestFailed = new AtomicBoolean();
+                    if (!cancelTargetOnClientClose(req, clientReq, requestFailed)) {
+                        return;
+                    }
                     clientReq.response().onSuccess(resp -> {
                         if (requestFailed.get()) {
                             return;
@@ -1592,6 +1596,9 @@ public class ElbV2DataPlane {
                         }
                         resp.pipeTo(req.response());
                         resp.exceptionHandler(error -> {
+                            if (req.response().closed()) {
+                                return;
+                            }
                             if (req.response().headWritten()) {
                                 req.response().close();
                             } else {
@@ -1614,6 +1621,20 @@ public class ElbV2DataPlane {
                     req.resume();
                 })
                 .onFailure(err -> backendConnectionFailed(req, err));
+    }
+
+    private static boolean cancelTargetOnClientClose(HttpServerRequest req, HttpClientRequest target,
+                                                     AtomicBoolean requestFailed) {
+        var response = req.response();
+        if (response.closed()) {
+            target.reset();
+            return false;
+        }
+        response.closeHandler(ignored -> {
+            requestFailed.set(true);
+            target.reset();
+        });
+        return true;
     }
 
     private void backendConnectionFailed(HttpServerRequest req, Throwable error) {
@@ -2442,6 +2463,9 @@ public class ElbV2DataPlane {
                     }
                     AtomicBoolean responseStarted = new AtomicBoolean();
                     AtomicBoolean requestFailed = new AtomicBoolean();
+                    if (!cancelTargetOnClientClose(req, clientReq, requestFailed)) {
+                        return;
+                    }
                     clientReq.response().onSuccess(resp -> {
                         if (requestFailed.get()) {
                             return;
@@ -2458,6 +2482,9 @@ public class ElbV2DataPlane {
                         }
                         resp.pipeTo(req.response());
                         resp.exceptionHandler(error -> {
+                            if (req.response().closed()) {
+                                return;
+                            }
                             if (req.response().headWritten()) {
                                 req.response().close();
                             } else {
