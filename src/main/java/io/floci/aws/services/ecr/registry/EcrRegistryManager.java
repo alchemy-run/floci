@@ -424,6 +424,10 @@ public class EcrRegistryManager {
         } catch (Exception e) {
             throw new RuntimeException("Failed to start ECR backing registry container: " + e.getMessage(), e);
         }
+        // A fresh container answers a moment after it starts. Wait here, not only
+        // in the one-time reconcile, so the request that started it is not
+        // proxied to a registry that isn't listening yet (a 502).
+        awaitReady();
         runReconcileOnce();
     }
 
@@ -532,17 +536,8 @@ public class EcrRegistryManager {
             return;
         }
         try {
-            // Give the registry a moment to be ready on first start
-            for (int i = 0; i < 10; i++) {
-                if (httpClient().ping()) {
-                    break;
-                }
-                try {
-                    Thread.sleep(200);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
+            if (!awaitReady()) {
+                return;
             }
             List<String> repos = httpClient().catalog();
             reconcileHook.accept(repos);
@@ -550,6 +545,26 @@ public class EcrRegistryManager {
         } catch (Exception e) {
             LOG.warnv("ECR reconcile-on-startup failed: {0}", e.getMessage());
         }
+    }
+
+    /**
+     * Wait up to two seconds for the registry to answer {@code /v2/}.
+     *
+     * @return {@code false} only when the waiting thread was interrupted
+     */
+    private boolean awaitReady() {
+        for (int i = 0; i < 10; i++) {
+            if (httpClient().ping()) {
+                return true;
+            }
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Value object returned by {@link #runGarbageCollect}. */
