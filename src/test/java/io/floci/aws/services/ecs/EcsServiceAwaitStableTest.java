@@ -11,6 +11,7 @@ import io.floci.aws.services.ecs.container.EcsContainerManager;
 import io.floci.aws.services.ecs.container.EcsTaskHandle;
 import io.floci.aws.services.ecs.model.AwsVpcConfiguration;
 import io.floci.aws.services.ecs.model.ContainerDefinition;
+import io.floci.aws.services.ecs.model.EcsLoadBalancer;
 import io.floci.aws.services.ecs.model.EcsServiceModel;
 import io.floci.aws.services.ecs.model.EcsTask;
 import io.floci.aws.services.ecs.model.LaunchType;
@@ -20,6 +21,7 @@ import io.floci.aws.services.ecs.model.TaskDefinition;
 import io.floci.aws.services.ecs.model.TaskStatus;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -44,7 +46,9 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -130,6 +134,38 @@ class EcsServiceAwaitStableTest {
 
         assertEquals(List.of("ecs-reconciler"), launchThreads,
                 "the pass runs on the single reconciler thread, so it never overlaps a scheduled tick");
+    }
+
+    @Test
+    void awaitServiceStable_replacesExitedTaskWithoutLeavingItsLoadBalancerTarget() {
+        List<EcsTask> launched = new ArrayList<>();
+        EcsContainerManager manager = dockerContainerManager(launched::add);
+        EcsLoadBalancerRegistrar registrar = mock(EcsLoadBalancerRegistrar.class);
+        when(registrar.targetsHealthy(any(), any(), anyString())).thenReturn(true);
+        EcsService service = dockerModeService(manager, registrar);
+        service.createCluster("web-cluster", REGION);
+        registerTaskDef(service, "web-fam", "app:1");
+        EcsLoadBalancer lb = new EcsLoadBalancer();
+        lb.setContainerName("app");
+        lb.setContainerPort(8080);
+        lb.setTargetGroupArn("arn:aws:elasticloadbalancing:us-east-1:000000000000:targetgroup/web/123");
+        EcsServiceModel svc = service.createService("web-cluster", "web-svc", "web-fam", 1,
+                LaunchType.FARGATE, List.of(lb), null, REGION);
+        service.reconcile();
+        EcsTask exited = launched.getFirst();
+
+        when(manager.getExitCodeIfStopped(anyString())).thenReturn(1, (Integer) null);
+        service.reconcile();
+        service.awaitServiceStable(svc, GENEROUS);
+
+        assertEquals(2, launched.size());
+        assertEquals(TaskStatus.STOPPED.name(), exited.getLastStatus());
+        InOrder order = inOrder(registrar, manager);
+        order.verify(registrar).registerTask(exited, svc, REGION);
+        order.verify(registrar).deregisterTask(exited, svc, REGION);
+        order.verify(manager).releaseTaskNetwork(exited, REGION);
+        order.verify(registrar).registerTask(launched.getLast(), svc, REGION);
+        verify(registrar).deregisterTask(any(), any(), anyString());
     }
 
     @Test
@@ -327,11 +363,15 @@ class EcsServiceAwaitStableTest {
     }
 
     private EcsService dockerModeService(EcsContainerManager containerManager) {
+        return dockerModeService(containerManager, mock(EcsLoadBalancerRegistrar.class));
+    }
+
+    private EcsService dockerModeService(EcsContainerManager containerManager, EcsLoadBalancerRegistrar registrar) {
         EmulatorConfig config = mock(EmulatorConfig.class, RETURNS_DEEP_STUBS);
         when(config.services().ecs().mock()).thenReturn(false);
         when(config.effectiveBaseUrl()).thenReturn("http://localhost:4566");
         return track(new EcsService(new RegionResolver(REGION, "000000000000"), containerManager,
-                config, mock(EcsLoadBalancerRegistrar.class), new InMemoryStorageFactory(), null));
+                config, registrar, new InMemoryStorageFactory(), null));
     }
 
     private EcsService track(EcsService service) {
