@@ -5684,6 +5684,7 @@ public class EcsService implements ContainerTeardown, ResourceProvider, Resettab
 
         LOG.infov("ECS task {0} reconciled to STOPPED (all containers exited)", taskArn);
         String region = taskRegion(task);
+        deregisterTaskFromLoadBalancers(task, region);
         containerManager.releaseTaskNetwork(task, region);
         if (eventPublisher != null) {
             eventPublisher.emitTaskLadder(task, TaskStatus.RUNNING, TaskStatus.STOPPED, region);
